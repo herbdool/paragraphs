@@ -504,6 +504,247 @@ function paragraphs_modal_admin_save_close($form, &$form_state) {
 }
 
 /**
+ * Recursively collects the paragraphs tree below a field as flat rows.
+ *
+ * Nested paragraphs are flattened so that the modal admin sort form can
+ * display and re-parent them in a single draggable table.
+ *
+ * @param object $entity
+ *   The entity (top-level host or a paragraphs item) that holds the field.
+ * @param string $field_name
+ *   The paragraphs field name on the entity.
+ * @param string $langcode
+ *   The language code under which the top-level field values are stored.
+ * @param array $rows
+ *   Collected rows, passed by reference. Each row is keyed by item_id and
+ *   contains 'entity', 'depth', 'field_name', 'parent' and 'langcode'.
+ * @param int $depth
+ *   (internal) The depth of the current level.
+ * @param int $parent_id
+ *   (internal) The item_id of the parent paragraphs item (or 0).
+ */
+function paragraphs_modal_admin_sort_tree($entity, $field_name, $langcode, &$rows, $depth = 0, $parent_id = 0) {
+  if (!is_object($entity)) {
+    return;
+  }
+  // Determine the language code under which this level's items are stored.
+  $langcodes = array();
+  if (isset($entity->langcode) && $entity->langcode) {
+    $langcodes[] = $entity->langcode;
+  }
+  $langcodes[] = $langcode;
+  $langcodes[] = LANGUAGE_NONE;
+  $langcodes = array_unique($langcodes);
+  $found_langcode = NULL;
+  foreach ($langcodes as $item_langcode) {
+    if (!empty($entity->{$field_name}[$item_langcode])) {
+      $found_langcode = $item_langcode;
+      break;
+    }
+  }
+  if (empty($found_langcode)) {
+    return;
+  }
+
+  foreach ($entity->{$field_name}[$found_langcode] as $delta => $item) {
+    if (!is_array($item)) {
+      continue;
+    }
+    $item_entity = paragraphs_field_get_entity($item);
+    if (empty($item_entity) || empty($item_entity->item_id)) {
+      continue;
+    }
+    $rows[$item_entity->item_id] = array(
+      'entity' => $item_entity,
+      'depth' => $depth,
+      'field_name' => $field_name,
+      'parent' => $parent_id,
+      'langcode' => $found_langcode,
+    );
+    // Descend into the paragraphs fields of this item's bundle.
+    foreach (field_info_instances('paragraphs_item', $item_entity->bundle) as $nested_field_name => $nested_instance) {
+      $nested_field = (array) field_info_field($nested_field_name);
+      if (empty($nested_field) || $nested_field['type'] != 'paragraphs') {
+        continue;
+      }
+      paragraphs_modal_admin_sort_tree($item_entity, $nested_field_name, $found_langcode, $rows, $depth + 1, $item_entity->item_id);
+    }
+  }
+}
+
+/**
+ * Orders submitted sort form values and derives each row's new location.
+ *
+ * @param array $rows
+ *   The current rows of the paragraphs tree, keyed by item_id, as returned by
+ *   paragraphs_modal_admin_sort_tree().
+ * @param array $row_values
+ *   Submitted values, keyed by item_id, each containing at least 'weight' and
+ *   'depth' (depth and parent fields are updated by tabledrag JavaScript).
+ * @param string $top_field_name
+ *   The paragraphs field name on the top-level host entity.
+ * @param string $host_entity_type
+ *   The entity type of the top-level host entity.
+ * @param string $host_bundle
+ *   The bundle of the top-level host entity.
+ *
+ * @return array|false
+ *   The rows, keyed by item_id, in their new order, each extended with:
+ *   - 'weight': the submitted weight.
+ *   - 'new_parent': the item_id of the new parent (or 0 for the top level).
+ *   - 'new_depth': the derived depth after clamping.
+ *   - 'new_field_name': the field into which the item is placed, or NULL when
+ *     the destination bundle contains several paragraphs fields and the item
+ *     cannot be placed unambiguously.
+ *   - 'host_entity_type': the entity type holding the destination field.
+ *   Returns FALSE when the submitted items do not match $rows, e.g. because
+ *   the structure changed while the form was open.
+ */
+function paragraphs_modal_admin_sort_form_plan($rows, $row_values, $top_field_name, $host_entity_type, $host_bundle) {
+  $submitted = array();
+  foreach ($row_values as $item_id => $value) {
+    if (is_array($value) && isset($value['weight'])) {
+      $submitted[$item_id] = $value;
+    }
+  }
+  // The submitted items must exactly match the current items.
+  if (count(array_diff_key($submitted, $rows)) || count(array_diff_key($rows, $submitted))) {
+    return FALSE;
+  }
+
+  // The maximum depth must not be smaller than the depth of existing items.
+  $max_depth = PARAGRAPHS_MODAL_ADMIN_MAX_DEPTH;
+  foreach ($rows as $row) {
+    $max_depth = max($max_depth, $row['depth']);
+  }
+
+  // Determine the new order. Ties fall back to the submitted element order,
+  // which equals the previous tree order.
+  $order = array();
+  $seq = 0;
+  foreach ($submitted as $item_id => $value) {
+    $order[$item_id] = array(
+      'weight' => (int) $value['weight'],
+      'seq' => $seq,
+    );
+    $seq++;
+  }
+  uasort($order, '_paragraphs_modal_admin_sort_form_order_cmp');
+
+  $planned = array();
+  $parents = array(); // Depth above the current row => item_id.
+  $prev_depth = -1;
+  foreach ($order as $item_id => $entry) {
+    $row = $rows[$item_id];
+    $depth = (int) $submitted[$item_id]['depth'];
+    if ($prev_depth < 0) {
+      // The first row is always at the top level.
+      $depth = 0;
+    }
+    else {
+      $depth = max(0, min($depth, $prev_depth + 1, $max_depth));
+    }
+    $row['weight'] = $entry['weight'];
+    $row['new_depth'] = $depth;
+    $row['new_parent'] = $depth > 0 ? $parents[$depth - 1] : 0;
+
+    // Determine the field into which this item is placed.
+    if ($row['new_parent'] == $row['parent']) {
+      $row['new_field_name'] = $row['field_name'];
+    }
+    else {
+      $candidates = paragraphs_modal_admin_sort_field_candidates($row['new_parent'], $top_field_name, $host_bundle, $rows);
+      if (in_array($row['field_name'], $candidates)) {
+        $row['new_field_name'] = $row['field_name'];
+      }
+      elseif (count($candidates) === 1) {
+        $row['new_field_name'] = $candidates[0];
+      }
+      else {
+        $row['new_field_name'] = NULL;
+      }
+    }
+    // Entity type that holds the destination field.
+    $row['host_entity_type'] = $row['new_parent'] == 0 ? $host_entity_type : 'paragraphs_item';
+    $planned[$item_id] = $row;
+
+    $parents = array_slice($parents, 0, $depth, TRUE);
+    $parents[$depth] = $item_id;
+    $prev_depth = $depth;
+  }
+
+  return $planned;
+}
+
+/**
+ * Sort callback for the paragraphs sort form; stable by design.
+ */
+function _paragraphs_modal_admin_sort_form_order_cmp($a, $b) {
+  if ($a['weight'] == $b['weight']) {
+    return $a['seq'] - $b['seq'];
+  }
+  return $a['weight'] < $b['weight'] ? -1 : 1;
+}
+
+/**
+ * Returns the paragraphs fields available to host children on a parent.
+ *
+ * @param int $parent_id
+ *   The item_id of the potential parent paragraphs item, or 0 for the top
+ *   level of the sorted field.
+ * @param string $top_field_name
+ *   The paragraphs field name on the top-level host entity.
+ * @param string $host_bundle
+ *   The bundle of the top-level host entity (currently unused, kept for
+ *   symmetry).
+ * @param array $rows
+ *   The collected rows, keyed by item_id (used to look up parent bundles).
+ *
+ * @return array
+ *   The machine names of paragraphs fields that children may be placed in.
+ */
+function paragraphs_modal_admin_sort_field_candidates($parent_id, $top_field_name, $host_bundle, $rows) {
+  if ($parent_id == 0 || empty($rows[$parent_id])) {
+    return array($top_field_name);
+  }
+  $candidates = array();
+  foreach (field_info_instances('paragraphs_item', $rows[$parent_id]['entity']->bundle) as $nested_field_name => $nested_instance) {
+    $nested_field = (array) field_info_field($nested_field_name);
+    if (!empty($nested_field) && $nested_field['type'] == 'paragraphs') {
+      $candidates[] = $nested_field_name;
+    }
+  }
+  return $candidates;
+}
+
+/**
+ * Checks whether a field instance allows a given paragraphs bundle.
+ *
+ * @param object|array $instance
+ *   The field instance of the destination field.
+ * @param string $bundle
+ *   The bundle of the paragraphs item that should be placed.
+ *
+ * @return bool
+ *   TRUE when the bundle is allowed.
+ */
+function paragraphs_modal_admin_sort_bundle_allowed($instance, $bundle) {
+  $settings = !empty($instance['settings']['allowed_bundles']) ? $instance['settings']['allowed_bundles'] : array();
+  // Bundles that are explicitly enabled are keyed by their own machine name.
+  $explicitly_enabled = FALSE;
+  foreach ($settings as $allowed_bundle_key => $allowed_bundle_value) {
+    if ($allowed_bundle_key === $allowed_bundle_value) {
+      $explicitly_enabled = TRUE;
+      break;
+    }
+  }
+  if (!$explicitly_enabled) {
+    return TRUE;
+  }
+  return isset($settings[$bundle]) && $settings[$bundle] === $bundle;
+}
+
+/**
  * Paragraphs sort dialog popup form.
  */
 function paragraphs_modal_admin_sort_form($form, &$form_state, $paragraphs_item) {
@@ -511,95 +752,227 @@ function paragraphs_modal_admin_sort_form($form, &$form_state, $paragraphs_item)
     backdrop_not_found();
   }
   $langcode = $paragraphs_item->langcode;
-  $host_entity = $paragraphs_item->hostEntity();
-  $field_name = $paragraphs_item->field_name;
-  $element = $paragraphs_item->fieldInfo();
-  $items = $host_entity->{$field_name};
 
-  // If the field can hold more than one item, display it as a draggable table.
-  if ($element['cardinality'] != 1 || count($form_state['build_info']['args']) > 1) {
-    $form['paragraphs_items']['#tree'] = TRUE;
-    $form['host_entity']['#tree'] = TRUE;
-    $table_id = backdrop_html_id($field_name . '_values');
+  // Paragraphs can be nested within other paragraphs; walk up the host chain
+  // to find the top-level host entity and the paragraphs field on it that
+  // contains this item.
+  $host_entity = NULL;
+  $host_entity_type = NULL;
+  $host_entity_id = NULL;
+  $host_entity_revision_id = NULL;
+  $host_entity_bundle = NULL;
+  $root_field_name = NULL;
+  $item = $paragraphs_item;
+  while (method_exists($item, 'hostEntity')) {
+    $host_entity = $item->hostEntity();
+    $host_entity_type = $item->hostEntityType();
+    $host_entity_id = $item->hostEntityId();
+    $host_entity_revision_id = $item->hostEntityRevisionId();
+    $host_entity_bundle = $item->hostEntityBundle();
+    $root_field_name = $item->field_name;
+    $item = $host_entity;
+  }
+  $root_field = field_info_field($root_field_name);
+  if (empty($host_entity) || empty($host_entity_type) || empty($root_field)) {
+    backdrop_not_found();
+  }
 
-    $rows = array();
+  // Display the whole tree of paragraphs (nested items included) as a
+  // draggable table.
+  $form['paragraphs_items']['#tree'] = TRUE;
+  $form['host_entity']['#tree'] = TRUE;
 
-    $form['host_entity'][] = array(
-      'entity_type' => array(
-        '#type' => 'hidden',
-        '#value' => $paragraphs_item->hostEntityType(),
-      ),
-      'entity_id' => array(
-        '#type' => 'hidden',
-        '#value' => $paragraphs_item->hostEntityId(),
-      ),
-      'revision_id' => array(
-        '#type' => 'hidden',
-        '#value' => $paragraphs_item->hostEntityRevisionId(),
-      ),
-      'bundle' => array(
-        '#type' => 'hidden',
-        '#value' => $paragraphs_item->hostEntityBundle(),
-      ),
-      'field_name' => array(
-        '#type' => 'hidden',
-        '#value' => $field_name,
-      ),
-    );
-    foreach ($items[$langcode] as $delta => $item) {
-      $item['entity'] = paragraphs_item_load($item['value']);
-      $item_render_array = $item['entity']->view('paragraphs_editor_preview', $langcode);
-      $item_markup = backdrop_render($item_render_array);
-      $has_markup = TRUE;
-      $bundle = paragraphs_bundle_load($item['entity']->bundle);
-      if (empty($item_markup) || empty(trim(strip_tags($item_markup, '<img><a>')))) {
-        $item_markup = $bundle->name;
-        $has_markup = FALSE;
-      }
-      $form['paragraphs_items'][$item['value']] = array(
-        'preview' => array(
-          '#markup' => $item_markup,
-        ),
-        'item_id' => array(
-          '#type' => 'hidden',
-          '#value' => $item['value'],
-        ),
-        'weight' => array(
-          '#type' => 'weight',
-          '#title' => t('Weight'),
-          '#default_value' => $delta,
-          '#delta' => 10,
-          '#title_display' => 'invisible',
-        ),
-      );
+  $rows = array();
+  paragraphs_modal_admin_sort_tree($host_entity, $root_field_name, $langcode, $rows);
+  $form['paragraphs_items']['#rows'] = $rows;
 
-      if ($has_markup) {
-        // Display collapsed if there is something to preview.
-        $summary_preview = trim(filter_xss(truncate_utf8(strip_tags($item_markup), 140, TRUE, TRUE, 150)));
-        $summary = t('Preview') . ($summary_preview ? '<span class="paragraphs--preview-description">: ' . $summary_preview . '</span>' : '');
-        $form['paragraphs_items'][$item['value']]['preview'] = array(
-          '#type' => 'details',
-          '#summary' => $summary,
-          '#details' => $item_markup,
-          '#attributes' => array(
-            'class' => array('paragraphs--collapsible-preview'),
-          ),
-        );
+  // When rebuilding after a validation error, replay the arrangement as
+  // submitted by the user.
+  $submitted = !empty($form_state['rebuild']) && !empty($form_state['values']['paragraphs_items']) ? $form_state['values']['paragraphs_items'] : array();
+  if ($submitted && !array_diff_key($submitted, $rows) && !array_diff_key($rows, $submitted)) {
+    $order = array();
+    $seq = 0;
+    foreach ($submitted as $item_id => $values) {
+      if (is_array($values) && isset($values['weight'])) {
+        $order[$item_id] = array('weight' => (int) $values['weight'], 'seq' => $seq);
+        $seq++;
       }
     }
-    $form['actions'] = array(
-      '#type' => 'actions',
-    );
-    $form['actions']['submit'] = array(
-      '#type' => 'submit',
-      '#value' => t('Save Order'),
-      '#ajax' => array(
-        'callback' => 'paragraphs_modal_admin_sort_form_close',
-        'effect' => 'fade',
+    uasort($order, '_paragraphs_modal_admin_sort_form_order_cmp');
+    $parents = array();
+    $prev_depth = -1;
+    $reordered = array();
+    foreach ($order as $item_id => $entry) {
+      $depth = $prev_depth < 0 ? 0 : max(0, min((int) $submitted[$item_id]['depth'], $prev_depth + 1));
+      $reordered[$item_id] = $rows[$item_id] + array('weight' => $entry['weight'], 'new_depth' => $depth);
+      $parents = array_slice($parents, 0, $depth, TRUE);
+      $parents[$depth] = $item_id;
+      $prev_depth = $depth;
+    }
+    $rows = $reordered;
+    $form['paragraphs_items']['#rows'] = $reordered;
+  }
+
+  // Tabledrag for re-parenting is supported whenever the tree has more than
+  // one item, like the taxonomy term overview.
+  $max_depth = PARAGRAPHS_MODAL_ADMIN_MAX_DEPTH;
+  foreach ($rows as $row) {
+    $max_depth = max($max_depth, $row['depth']);
+  }
+  $form['#max_depth'] = $max_depth;
+  $form['#parent_fields'] = count($rows) > 1;
+
+  $form['host_entity'][] = array(
+    'entity_type' => array(
+      '#type' => 'hidden',
+      '#value' => $host_entity_type,
+    ),
+    'entity_id' => array(
+      '#type' => 'hidden',
+      '#value' => $host_entity_id,
+    ),
+    'revision_id' => array(
+      '#type' => 'hidden',
+      '#value' => $host_entity_revision_id,
+    ),
+    'bundle' => array(
+      '#type' => 'hidden',
+      '#value' => $host_entity_bundle,
+    ),
+    'field_name' => array(
+      '#type' => 'hidden',
+      '#value' => $root_field_name,
+    ),
+    'langcode' => array(
+      '#type' => 'hidden',
+      '#value' => $langcode,
+    ),
+  );
+
+  $weight_delta = max(10, count($rows));
+  $weight_seq = 0;
+  foreach ($rows as $item_id => $row) {
+    $item_entity = $row['entity'];
+    $item_render_array = $item_entity->view('paragraphs_editor_preview', $row['langcode']);
+    $item_markup = backdrop_render($item_render_array);
+    $has_markup = TRUE;
+    $bundle = paragraphs_bundle_load($item_entity->bundle);
+    if (empty($item_markup) || empty(trim(strip_tags($item_markup, '<img><a>')))) {
+      $item_markup = $bundle->name;
+      $has_markup = FALSE;
+    }
+    $form['paragraphs_items'][$item_id] = array(
+      '#depth' => isset($row['new_depth']) ? $row['new_depth'] : $row['depth'],
+      'preview' => array(
+        '#markup' => $item_markup,
+      ),
+      'item_id' => array(
+        '#type' => 'hidden',
+        '#value' => $item_id,
+      ),
+      'parent' => array(
+        '#type' => 'hidden',
+        // Yes, default_value on a hidden element. It needs to remain
+        // changeable by the tabledrag JavaScript.
+        '#default_value' => $row['parent'],
+      ),
+      'depth' => array(
+        '#type' => 'hidden',
+        // Same as above, the depth is modified by JavaScript.
+        '#default_value' => !isset($row['new_depth']) ? $row['depth'] : $row['new_depth'],
+      ),
+      'weight' => array(
+        '#type' => 'weight',
+        '#title' => t('Weight'),
+        '#default_value' => isset($row['weight']) ? $row['weight'] : $weight_seq++,
+        '#delta' => $weight_delta,
+        '#title_display' => 'invisible',
       ),
     );
+
+    if ($has_markup) {
+      // Display collapsed if there is something to preview.
+      $summary_preview = trim(filter_xss(truncate_utf8(strip_tags($item_markup), 140, TRUE, TRUE, 150)));
+      $summary = t('Preview') . ($summary_preview ? '<span class="paragraphs--preview-description">: ' . $summary_preview . '</span>' : '');
+      $form['paragraphs_items'][$item_id]['preview'] = array(
+        '#type' => 'details',
+        '#summary' => $summary,
+        '#details' => $item_markup,
+        '#attributes' => array(
+          'class' => array('paragraphs--collapsible-preview'),
+        ),
+      );
+    }
   }
+  $form['actions'] = array(
+    '#type' => 'actions',
+  );
+  $form['actions']['submit'] = array(
+    '#type' => 'submit',
+    '#value' => t('Save Order'),
+    '#ajax' => array(
+      'callback' => 'paragraphs_modal_admin_sort_form_close',
+      'effect' => 'fade',
+    ),
+  );
   return $form;
+}
+
+/**
+ * Validation for the paragraphs sort dialog popup form.
+ *
+ * Verifies that paragraphs moved by the user are allowed at their new
+ * location.
+ */
+function paragraphs_modal_admin_sort_form_validate($form, &$form_state) {
+  if (empty($form['paragraphs_items']['#rows']) || empty($form_state['values']['paragraphs_items'])) {
+    return;
+  }
+  $rows = $form['paragraphs_items']['#rows'];
+  $values = $form_state['values'];
+  $top_field_name = $values['host_entity'][0]['field_name'];
+  $host_entity_type = $values['host_entity'][0]['entity_type'];
+  $host_bundle = $values['host_entity'][0]['bundle'];
+  $plan = paragraphs_modal_admin_sort_form_plan($rows, $values['paragraphs_items'], $top_field_name, $host_entity_type, $host_bundle);
+  if ($plan === FALSE) {
+    form_set_error('paragraphs_items', t('The paragraphs have changed since this form was loaded. Reload the page and try again.'));
+    return;
+  }
+  $form_state['paragraphs_modal_admin_sort_plan'] = $plan;
+
+  // Count how many paragraphs end up in each destination.
+  $group_counts = array();
+  foreach ($plan as $item_id => $row) {
+    $key = $row['new_parent'] . ':' . $row['new_field_name'];
+    $group_counts[$key][] = $item_id;
+  }
+
+  $field_cache = array();
+  foreach ($plan as $item_id => $row) {
+    if ($row['new_parent'] == $row['parent']) {
+      continue;
+    }
+    $moved_bundle_name = paragraphs_bundle_load($rows[$item_id]['entity']->bundle)->name;
+    if ($row['new_field_name'] === NULL) {
+      form_error($form['paragraphs_items'][$item_id]['weight'], t('!type cannot be moved to this position because the destination paragraph type contains several paragraphs fields.', array('!type' => $moved_bundle_name)));
+      continue;
+    }
+    // Check that the destination instance allows this bundle.
+    $instance = field_info_instance($row['host_entity_type'], $row['new_field_name'], $row['new_parent'] == 0 ? $host_bundle : $rows[$row['new_parent']]['entity']->bundle);
+    if (empty($instance) || !paragraphs_modal_admin_sort_bundle_allowed($instance, $rows[$item_id]['entity']->bundle)) {
+      form_error($form['paragraphs_items'][$item_id]['weight'], t('!type cannot be moved to this position because it is not an allowed type here.', array('!type' => $moved_bundle_name)));
+      continue;
+    }
+    // Check cardinality of the destination.
+    if (!isset($field_cache[$row['new_field_name']])) {
+      $field_cache[$row['new_field_name']] = (array) field_info_field($row['new_field_name']);
+    }
+    $cardinality = $field_cache[$row['new_field_name']]['cardinality'];
+    $key = $row['new_parent'] . ':' . $row['new_field_name'];
+    if ($cardinality != FIELD_CARDINALITY_UNLIMITED && count($group_counts[$key]) > $cardinality) {
+      form_error($form['paragraphs_items'][$item_id]['weight'], t('!type cannot be moved to this position because there is not enough room in the destination.', array('!type' => $moved_bundle_name)));
+    }
+  }
 }
 
 /**
@@ -610,20 +983,65 @@ function paragraphs_modal_admin_sort_form_submit($form, &$form_state) {
   $entity_type = $form_state['values']['host_entity'][0]['entity_type'];
   $entity_id = $form_state['values']['host_entity'][0]['entity_id'];
   $field_name = $form_state['values']['host_entity'][0]['field_name'];
+  $bundle = $form_state['values']['host_entity'][0]['bundle'];
+  $langcode = $form_state['values']['host_entity'][0]['langcode'];
   $entity = entity_load($entity_type, $entity_id);
-
-  $unsorted_items = $entity->{$field_name}[$entity->langcode];
-  unset($entity->{$field_name}[$entity->langcode]);
-
-  foreach ($unsorted_items as $key => $entity_item) {
-    $item_id = $entity_item['value'];
-    $unsorted_items[$key]['weight'] = $form_state['values']['paragraphs_items'][$item_id]['weight'];
+  if (empty($entity)) {
+    return;
   }
-  backdrop_sort($unsorted_items, array('weight'));
-  $sorted_items = array_values($unsorted_items);
-  $entity->{$field_name}[$entity->langcode] = $sorted_items;
-  $entity->save();
+
+  // Collect the current tree from the freshly loaded host entity.
+  $rows = array();
+  paragraphs_modal_admin_sort_tree($entity, $field_name, $langcode, $rows);
+  $plan = paragraphs_modal_admin_sort_form_plan($rows, $form_state['values']['paragraphs_items'], $field_name, $entity_type, $bundle);
+  if ($plan === FALSE) {
+    watchdog('paragraphs', 'Skipped paragraphs resorting for %type %id because the submitted structure does not match the current one.', array('%type' => $entity_type, '%id' => $entity_id), WATCHDOG_WARNING);
+    return;
+  }
+
+  // Apply the new field name to paragraphs moved into a differently named
+  // paragraphs field.
+  foreach ($plan as $item_id => $row) {
+    if ($row['new_field_name'] !== NULL && $row['new_field_name'] != $row['field_name']) {
+      $rows[$item_id]['entity']->field_name = $row['new_field_name'];
+    }
+  }
+
+  // Rebuild the field values of every parent entity, embedding the (loaded)
+  // paragraphs item entities so that saving the host entity re-parents and
+  // re-orders all descendants through paragraphs_field_presave().
+  $lists = array();
+  foreach ($plan as $item_id => $row) {
+    $key = $row['new_parent'] . '|' . $row['new_field_name'] . '|' . $row['langcode'];
+    $lists[$key][] = $rows[$item_id]['entity'];
+  }
+  foreach ($plan as $item_id => $row) {
+    $key = $row['new_parent'] . '|' . $row['new_field_name'] . '|' . $row['langcode'];
+    if ($row['new_parent'] == 0) {
+      $entity->{$row['new_field_name']}[$row['langcode']] = $lists[$key];
+    }
+    else {
+      $parent_entity = $rows[$row['new_parent']]['entity'];
+      $parent_entity->{$row['new_field_name']}[$row['langcode']] = $lists[$key];
+    }
+  }
+
+  // Save the host entity while removal handling in paragraphs_field_update()
+  // is disabled, since paragraphs have only been moved, not removed.
+  paragraphs_field_update_skip(TRUE);
+  try {
+    if (method_exists($entity, 'save')) {
+      $entity->save();
+    }
+    else {
+      entity_plus_save($entity_type, $entity);
+    }
+  }
+  finally {
+    paragraphs_field_update_skip(FALSE);
+  }
 }
+
 
 /**
  * Close Ajax modal popup.
@@ -655,33 +1073,59 @@ function paragraphs_modal_admin_sort_form_close($form, &$form_state) {
 }
 
 /**
- * Paragraphs sort dialog popup form.
+ * Returns HTML for the paragraphs sort form as a sortable, nested list.
+ *
+ * The paragraphs tree is flattened into a single draggable table. Tabledrag
+ * JavaScript handles the indentation (like the taxonomy term overview), so
+ * paragraphs can be dragged to another position or into a different
+ * sub-tree.
+ *
+ * @param $variables
+ *   An associative array containing:
+ *   - form: A render element representing the form.
+ *
+ * @see paragraphs_modal_admin_sort_form()
  */
 function theme_paragraphs_modal_admin_sort_form($variables) {
   $form = $variables['form'];
+  $parent_fields = !empty($form['#parent_fields']);
+  $max_depth = !empty($form['#max_depth']) ? (int) $form['#max_depth'] : 0;
 
   // Initialize the variable which will store our table rows.
   $rows = array();
 
-  // Iterate over each element in our $form['example_items'] array.
+  // Iterate over each element in our $form['paragraphs_items'] array.
   foreach (element_children($form['paragraphs_items']) as $id) {
-    $form['paragraphs_items'][$id]['weight']['#attributes']['class'] = array('paragraphs-item-weight');
+    $item = &$form['paragraphs_items'][$id];
+    $depth = !empty($item['#depth']) ? (int) $item['#depth'] : 0;
+
+    $item['weight']['#attributes']['class'] = array('paragraphs-item-weight');
+    $item['item_id']['#attributes']['class'] = array('paragraphs-item-id');
+    if ($parent_fields) {
+      $item['parent']['#attributes']['class'] = array('paragraphs-parent');
+      $item['depth']['#attributes']['class'] = array('paragraphs-depth');
+    }
+
+    // The first cell contains the indentation, the drag handle (inserted by
+    // tabledrag JavaScript), the preview and the hidden fields per row.
+    $cell = ($depth > 0 ? theme('indentation', array('size' => $depth)) : '')
+      . backdrop_render($item['preview'])
+      . ($parent_fields
+        ? backdrop_render($item['parent']) . backdrop_render($item['item_id']) . backdrop_render($item['depth'])
+        : backdrop_render($item['item_id']));
+
     $rows[] = array(
       'data' => array(
-        array(
-          'data' => '',
-          'class' => array('field-multiple-drag'),
-        ),
-        backdrop_render($form['paragraphs_items'][$id]['preview']),
-        backdrop_render($form['paragraphs_items'][$id]['weight']),
+        array('data' => $cell),
+        backdrop_render($item['weight']),
       ),
       'class' => array('draggable'),
     );
+    unset($item);
   }
   $header = array(
     array(
       'data' => t('Preview'),
-      'colspan' => 2,
       'class' => array('field-label'),
     ),
     t('Weight'),
@@ -697,6 +1141,13 @@ function theme_paragraphs_modal_admin_sort_form($variables) {
   $form['#children'] = $output;
   $output .= backdrop_render_children($form);
 
+  if ($parent_fields) {
+    // Allow dragging paragraphs between sub-trees: re-match the parent field,
+    // recompute the depth and keep the sibling order, like the taxonomy term
+    // overview form.
+    backdrop_add_tabledrag($table_id, 'match', 'parent', 'paragraphs-parent', 'paragraphs-parent', 'paragraphs-item-id', FALSE, $max_depth);
+    backdrop_add_tabledrag($table_id, 'depth', 'group', 'paragraphs-depth', NULL, NULL, FALSE, $max_depth);
+  }
   backdrop_add_tabledrag($table_id, 'order', 'sibling', 'paragraphs-item-weight');
   return $output;
 }
@@ -871,6 +1322,7 @@ function paragraphs_modal_admin_add_form($form, &$form_state, $mode, $paragraphs
     'bundle' => $paragraphs_bundle->bundle,
     'field_name' => $field_name,
   ));
+  /** @var ParagraphsItemEntity $new_paragraph */
   $new_paragraph->setHostEntity($host_entity_type, $host_entity, $host_entity->langcode, FALSE);
   $new_paragraph->position = $new_paragraph_position;
 
@@ -946,7 +1398,7 @@ function paragraphs_modal_admin_add_form_submit($form, &$form_state) {
     );
 
     // Load the paragraphs field from the host entity and insert the new paragraph item in the correct position.
-    if ($paragraphs = field_get_items($host_entity_type, $host_entity, $paragraphs_item->field_name)) {
+    if ($paragraphs = (array) field_get_items($host_entity_type, $host_entity, $paragraphs_item->field_name)) {
       array_splice($paragraphs, $paragraphs_item->position, 0, $new_paragraph);
     }
 
